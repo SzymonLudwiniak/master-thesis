@@ -1,0 +1,122 @@
+#version 460 core
+
+layout (local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+struct VPL {
+    vec4 positionAndRadius;
+    vec4 colorAndIntensity;
+};
+layout (std430, binding = 1) buffer VPLBuffer {
+    VPL vpls[];
+};
+
+layout (std430, binding = 3) coherent buffer CounterBuffer {
+    uint globalVPLCount;
+};
+
+uniform vec3 uGridOrigin;
+uniform uvec3 uGridRes;
+uniform float uCellSize;
+uniform float uRadiusMultiplier;
+
+uniform sampler2D gHeightMap;
+uniform sampler2D uFloorHeightMap;
+
+uniform vec3 uLightDirection;
+uniform float uVplOffset;
+
+uniform vec2 uMapOffset;
+uniform vec2 uMapSize;
+uniform vec2 uWaterSize;
+uniform vec3 uWaterPosition;
+uniform vec3 uRayCasterPosition;
+
+
+float ray_march(vec3 startPos, vec3 rayDir) {
+    float t = 0.0;
+    float stepSize = 0.05; 
+    
+    vec3 currentPos = startPos;
+
+    for(int i = 0; i < 150; i++) {
+        t += stepSize;
+        currentPos += rayDir * stepSize;
+
+        vec2 uv = (currentPos.xz - uMapOffset) / uMapSize;
+
+        if(uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return -1.0;
+
+        float floorY = texture(uFloorHeightMap, uv).r;
+
+        if(currentPos.y < floorY) {
+            return t;
+        }
+    }
+    return -1.0;
+}
+
+float intersect_walls(vec3 startPos, vec3 rayDir)
+{
+    float minX = uWaterPosition.x;
+    float maxX = uWaterPosition.x + uWaterSize.x;
+    float minZ = uWaterPosition.z;
+    float maxZ = uWaterPosition.z + uWaterSize.y;
+
+    vec2 invDir = 1.0 / max(abs(rayDir.xz), vec2(1e-6)) * sign(rayDir.xz);
+
+    float t1 = (minX - startPos.x) * invDir.x;
+    float t2 = (maxX - startPos.x) * invDir.x;
+    float t3 = (minZ - startPos.z) * invDir.y;
+    float t4 = (maxZ - startPos.z) * invDir.y;
+
+    float tMin = max(min(t1, t2), min(t3, t4));
+    float tMax = min(max(t1, t2), max(t3, t4));
+
+    if (tMax < 0.0 || tMin > tMax)
+        return -1.0;
+
+    return tMin > 0.0 ? tMin : tMax;
+}
+
+
+void main(){
+    ivec2 pixelCoords = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dimensions = textureSize(gHeightMap, 0);
+
+    if(pixelCoords.x >= dimensions.x || pixelCoords.y >= dimensions.y) return;
+
+    vec2 uv = (vec2(pixelCoords) + 0.5) / vec2(dimensions);
+    vec4 waveData = texture(gHeightMap, uv);
+
+    float displacement = waveData.r;
+    vec3 normal = normalize(waveData.gba);
+
+    vec3 surfacePos;
+    surfacePos.x = uWaterPosition.x + uv.x * uWaterSize.x;
+    surfacePos.y = uWaterPosition.y + displacement;
+    surfacePos.z = uWaterPosition.z + uv.y * uWaterSize.y;
+
+    float eta = 1.0 / 1.33;
+    vec3 incidentVec = normalize(surfacePos - uRayCasterPosition);
+    vec3 refractDir = refract(incidentVec, normal, eta);
+
+    if(length(refractDir) == 0.0 || refractDir.y >= 0.0) {
+        return;
+    }
+    
+    float t = ray_march(surfacePos, refractDir);
+    if (t <= 0.0) return;
+    vec3 hitPos = surfacePos + refractDir * t;
+    hitPos -= refractDir * uVplOffset;
+
+    uint outIndex = atomicAdd(globalVPLCount, 1);
+
+    float radius = uCellSize * uRadiusMultiplier;
+
+    vec3 color = vec3(0.5, 0.7, 1.0);
+
+    float intensity = 0.035;
+
+    vpls[outIndex].positionAndRadius = vec4(hitPos, radius);
+    vpls[outIndex].colorAndIntensity = vec4(color, intensity);
+}

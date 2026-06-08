@@ -1,0 +1,85 @@
+#version 460 core
+
+layout (local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout (rgba32f, binding = 0) writeonly uniform image2D heightMap;
+
+uniform float uTime;
+uniform vec2 uPlaneSize; 
+
+// Water settings
+uniform float uNoiseScale; // mesh density
+uniform float uWaveHeight;
+uniform float uTimeSpeed;
+
+vec2 hash2(vec2 p) {
+    p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
+    return fract(sin(p) * 43758.5453);
+}
+
+float voronoi(vec2 x) {
+    vec2 n = floor(x);
+    vec2 f = fract(x);
+
+    float minDist = 1.0; 
+
+    //3x3 neighbours
+    for(int j = -1; j <= 1; j++) {
+        for(int i = -1; i <= 1; i++) {
+            vec2 g = vec2(float(i), float(j));
+            vec2 o = hash2(n + g);
+            
+            // animation :---)
+            vec2 pos = 0.5 + 0.5 * sin(uTime * uTimeSpeed + 6.2831 * o);
+            
+            vec2 r = g + pos - f;
+            float d = length(r);
+
+            float k = 0.1;
+            float h = max(k-abs(minDist-d), 0.0);
+            minDist = min(minDist, d) - h*h*0.25 / k;
+        }
+    }
+    
+    // profiling waves
+    return pow(minDist, 1.5);
+}
+
+float getWaterHeight(vec2 pos) {
+    float h1 = voronoi(pos * uNoiseScale);
+    float h2 = voronoi(pos * uNoiseScale * 2.5 + 4.5); // second octave with offset
+    
+    float finalH = mix(h1, h1, 0.2);
+    
+    return finalH * uWaveHeight;
+}
+
+void main()
+{
+    ivec2 pixelCoords = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = imageSize(heightMap);
+
+    if (pixelCoords.x >= dims.x || pixelCoords.y >= dims.y)
+        return;
+
+    vec2 uv = vec2(pixelCoords) / vec2(dims);
+    
+    vec2 worldPos = uv * uPlaneSize; 
+
+    float h = getWaterHeight(worldPos);
+    
+    vec2 texelSize = uPlaneSize / vec2(dims);
+    // finite difference - normals
+    float e = max(texelSize.x, texelSize.y) * 0.5; // epslon :>
+    float hRight = getWaterHeight(worldPos + vec2(e, 0.0));
+    float hUp    = getWaterHeight(worldPos + vec2(0.0, e));
+    
+    vec3 v1 = vec3(e, hRight - h, 0.0);
+    vec3 v2 = vec3(0.0, hUp - h, e);
+    
+    vec3 normal = normalize(cross(v2, v1)); 
+
+    vec3 finalPos = vec3(worldPos.x, h, worldPos.y);
+    
+    imageStore(heightMap, pixelCoords, vec4(h, normal));
+}

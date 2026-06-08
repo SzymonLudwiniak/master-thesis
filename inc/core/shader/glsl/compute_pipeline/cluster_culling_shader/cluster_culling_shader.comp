@@ -1,0 +1,97 @@
+#version 460 core
+
+layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+
+struct VPL {
+    vec4 positionAndRadius;
+    vec4 colorAndIntensity;
+};
+layout (std430, binding = 1) buffer VPLBuffer {
+    VPL vpls[];
+};
+
+layout (std430, binding = 3) buffer VPLCounterBuffer {
+    uint dynamicVPLCount;
+};
+
+struct Cluster {
+    uint headNodeIndex; 
+    uint count;
+};
+layout (std430, binding = 12) buffer ClusterBuffer {
+    Cluster clusters[];
+};
+
+struct VPLNode {
+    uint vplIndex;
+    uint nextNodeIndex;
+};
+layout (std430, binding = 13) buffer LightIndexBuffer {
+    VPLNode nodes[];
+};
+
+layout (std430, binding = 14) buffer GlobalNodeCount {
+    uint globalNodeCount;
+};
+
+uniform mat4 view;
+uniform mat4 projection;
+uniform float zNear;
+uniform float zFar;
+uniform uvec3 gridSize;
+
+uvec3 getClusterIndex(vec3 viewPos) {
+    float z = -viewPos.z; 
+    if (z < zNear) z = zNear;
+
+    float zScale = float(gridSize.z) / log(zFar / zNear);
+    float zBias = -(float(gridSize.z) * log(zNear) / log(zFar / zNear));
+    uint clusterZ = uint(max(log(z) * zScale + zBias, 0.0));
+    clusterZ = min(clusterZ, gridSize.z - 1);
+
+    vec4 clipPos = projection * vec4(viewPos, 1.0);
+    vec2 ndcPos = clipPos.xy / clipPos.w;
+    vec2 screenUV = ndcPos * 0.5 + 0.5;
+    
+    uint clusterX = uint(clamp(screenUV.x * gridSize.x, 0.0, float(gridSize.x - 1)));
+    uint clusterY = uint(clamp(screenUV.y * gridSize.y, 0.0, float(gridSize.y - 1)));
+
+    return uvec3(clusterX, clusterY, clusterZ);
+}
+
+void main() {
+    uint vplIndex = gl_GlobalInvocationID.x;
+    
+    if (vplIndex >= dynamicVPLCount) return;
+
+    VPL vpl = vpls[vplIndex];
+    
+    vec3 viewPos = (view * vec4(vpl.positionAndRadius.xyz, 1.0)).xyz;
+    float radius = vpl.positionAndRadius.w;
+    
+    uvec3 c1 = getClusterIndex(viewPos - vec3(radius));
+    uvec3 c2 = getClusterIndex(viewPos + vec3(radius));
+    
+    uvec3 minC = min(c1, c2);
+    uvec3 maxC = max(c1, c2);
+    
+
+    for(uint z = minC.z; z <= maxC.z; z++) {
+        for(uint y = minC.y; y <= maxC.y; y++) {
+            for(uint x = minC.x; x <= maxC.x; x++) {
+                
+                uint cluster1D = x + y * gridSize.x + z * gridSize.x * gridSize.y;
+            
+                uint newNodeIndex = atomicAdd(globalNodeCount, 1);
+
+                nodes[newNodeIndex].vplIndex = vplIndex;
+                
+                uint oldHead = atomicExchange(clusters[cluster1D].headNodeIndex, newNodeIndex);
+                nodes[newNodeIndex].nextNodeIndex = oldHead;
+                
+                atomicAdd(clusters[cluster1D].count, 1);
+            }
+        }
+    }
+}
